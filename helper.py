@@ -5,6 +5,7 @@ import grain.python as pygrain
 import optax
 import tiktoken
 from pathlib import Path
+import numpy as np
 
 tokenizer = tiktoken.get_encoding("gpt2")
 
@@ -64,22 +65,36 @@ def load_stories_from_file(
 
 
 class TransformerBlock(nnx.Module):
-
     def __init__(self, embed_dim, num_heads, ff_dim, *, rngs):
-        
-        self.attention = nnx.MultiHeadAttention(
-            num_heads=num_heads,
-            in_features=embed_dim,
-            qkv_features=embed_dim,
-            out_features=embed_dim,
-            decode=False,
-            rngs=rngs
-        )
-        
+        self.ln1 = nnx.LayerNorm(embed_dim, rngs=rngs)
+        self.attention = nnx.MultiHeadAttention(num_heads=num_heads, in_features=embed_dim,
+                                                decode=False, rngs=rngs)
+        self.ln2 = nnx.LayerNorm(embed_dim, rngs=rngs)
+        self.ff1 = nnx.Linear(embed_dim, ff_dim, rngs=rngs)
+        self.ff2 = nnx.Linear(ff_dim, embed_dim, rngs=rngs)
+
     def __call__(self, x, mask=None):
-        attn_out = self.attention(x, mask=mask)
-        x = x + attn_out
+        x = x + self.attention(self.ln1(x), mask=mask)
+        x = x + self.ff2(nnx.gelu(self.ff1(self.ln2(x))))
         return x
+
+# class TransformerBlock(nnx.Module):
+
+#     def __init__(self, embed_dim, num_heads, ff_dim, *, rngs):
+        
+#         self.attention = nnx.MultiHeadAttention(
+#             num_heads=num_heads,
+#             in_features=embed_dim,
+#             qkv_features=embed_dim,
+#             out_features=embed_dim,
+#             decode=False,
+#             rngs=rngs
+#         )
+        
+#     def __call__(self, x, mask=None):
+#         attn_out = self.attention(x, mask=mask)
+#         x = x + attn_out
+#         return x
 
 class TokenAndPositionEmbedding(nnx.Module):
     def __init__(self, maxlen, vocab_size, embed_dim, *, rngs):
@@ -91,10 +106,47 @@ class TokenAndPositionEmbedding(nnx.Module):
         positions = jnp.arange(seq_len)[None, :]
         return self.token_emb(x) + self.pos_emb(positions)
 
+# class MiniGPT(nnx.Module):
+
+#     def __init__(self, maxlen=maxlen, vocab_size=vocab_size, embed_dim=embed_dim, num_heads=num_heads,
+#                  feed_forward_dim=feed_forward_dim, num_transformer_blocks=num_transformer_blocks, *, rngs=nnx.Rngs(0)):
+
+#         self.maxlen = maxlen
+
+#         self.embedding = TokenAndPositionEmbedding(maxlen, vocab_size, embed_dim, rngs=rngs)
+
+#         self.transformer_blocks = [
+#             TransformerBlock(embed_dim, num_heads, feed_forward_dim, rngs=rngs)
+#             for _ in range(num_transformer_blocks)
+#         ]
+
+#         self.output_layer = nnx.Linear(embed_dim, vocab_size, use_bias=False, rngs=rngs)
+        
+#     def causal_attention_mask(self, seq_len):
+#         return jnp.tril(jnp.ones((seq_len, seq_len)))
+
+#     def __call__(self, token_ids):
+#         seq_len = token_ids.shape[1]
+#         mask = self.causal_attention_mask(seq_len)
+
+#         x = self.embedding(token_ids)
+
+#         for block in self.transformer_blocks:
+#             x = block(x, mask=mask)
+
+#         logits = self.output_layer(x)
+
+#         return logits
+
+
 class MiniGPT(nnx.Module):
 
     def __init__(self, maxlen=maxlen, vocab_size=vocab_size, embed_dim=embed_dim, num_heads=num_heads,
-                 feed_forward_dim=feed_forward_dim, num_transformer_blocks=num_transformer_blocks, *, rngs=nnx.Rngs(0)):
+                 feed_forward_dim=feed_forward_dim, num_transformer_blocks=num_transformer_blocks,
+                 *, rngs=None):
+
+        if rngs is None:
+            rngs = nnx.Rngs(0)
 
         self.maxlen = maxlen
 
@@ -105,10 +157,12 @@ class MiniGPT(nnx.Module):
             for _ in range(num_transformer_blocks)
         ]
 
+        self.final_ln = nnx.LayerNorm(embed_dim, rngs=rngs)
+
         self.output_layer = nnx.Linear(embed_dim, vocab_size, use_bias=False, rngs=rngs)
-        
+
     def causal_attention_mask(self, seq_len):
-        return jnp.tril(jnp.ones((seq_len, seq_len)))
+        return jnp.tril(jnp.ones((seq_len, seq_len), dtype=bool))
 
     def __call__(self, token_ids):
         seq_len = token_ids.shape[1]
@@ -119,9 +173,11 @@ class MiniGPT(nnx.Module):
         for block in self.transformer_blocks:
             x = block(x, mask=mask)
 
+        x = self.final_ln(x)
         logits = self.output_layer(x)
 
         return logits
+
 
 def generate_text(model, start_tokens, max_new_tokens=50, temperature=1.0):
     tokens = list(start_tokens)
@@ -166,15 +222,21 @@ class StoryDataset:
     def __len__(self):
         return len(self.stories)
 
+    # def __getitem__(self, idx):
+    #     story = self.stories[idx]
+    #     tokens = self.tokenizer.encode(story, allowed_special={'<|endoftext|>'})
+
+    #     if len(tokens) > self.maxlen:
+    #         tokens = tokens[:self.maxlen]
+
+    #     tokens.extend([0] * (self.maxlen - len(tokens)))
+    #     return tokens
+
     def __getitem__(self, idx):
-        story = self.stories[idx]
-        tokens = self.tokenizer.encode(story, allowed_special={'<|endoftext|>'})
-
-        if len(tokens) > self.maxlen:
-            tokens = tokens[:self.maxlen]
-
-        tokens.extend([0] * (self.maxlen - len(tokens)))
-        return tokens
+        tokens = self.tokenizer.encode(self.stories[idx], allowed_special={'<|endoftext|>'})
+        tokens = tokens[:self.maxlen + 1]
+        tokens = tokens + [-1] * (self.maxlen + 1 - len(tokens))
+        return np.array(tokens, dtype=np.int32)
 
 
 

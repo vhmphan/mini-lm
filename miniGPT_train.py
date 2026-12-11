@@ -57,11 +57,13 @@ if args.cont is not None:
     print(f"Loaded weights from {resume_path}")
 
 def loss_fn(model, batch):
-    inputs, targets = batch
+    inputs = jnp.maximum(batch[:, :-1], 0)   # -1 → 0 so the embedding lookup works
+    targets = batch[:, 1:]
+
+    mask = targets >= 0                      # True only at real tokens
     logits = model(inputs)
-    loss = optax.softmax_cross_entropy_with_integer_labels(
-        logits, targets
-    ).mean()
+    losses = optax.softmax_cross_entropy_with_integer_labels(logits, jnp.maximum(targets, 0))
+    loss = (losses * mask).sum() / mask.sum()
     return loss, logits
 
 
@@ -91,12 +93,19 @@ metrics = nnx.MultiMetric(
 )
 
 
+# @nnx.jit
+# def train_step(model, optimizer, metrics, batch):
+#     grad_fn = nnx.value_and_grad(loss_fn, has_aux=True)
+#     (loss, logits), grads = grad_fn(model, batch)
+
+#     metrics.update(loss=loss, logits=logits, labels=batch[1])
+#     optimizer.update(grads)
+
 @nnx.jit
 def train_step(model, optimizer, metrics, batch):
     grad_fn = nnx.value_and_grad(loss_fn, has_aux=True)
     (loss, logits), grads = grad_fn(model, batch)
-
-    metrics.update(loss=loss, logits=logits, labels=batch[1])
+    metrics.update(loss=loss)
     optimizer.update(grads)
 
 
@@ -108,6 +117,7 @@ prep_target_batch = jax.vmap(
 from time import perf_counter
 training_start = perf_counter()
 
+
 for epoch in range(num_epochs):
     step = 0
     for batch in text_dl:
@@ -115,7 +125,8 @@ for epoch in range(num_epochs):
         target_batch = prep_target_batch(
             jnp.array(jnp.array(batch).T)).astype(jnp.int32)
         print(".", end="")
-        train_step(model, optimizer, metrics, (input_batch, target_batch))
+        # train_step(model, optimizer, metrics, (input_batch, target_batch))
+        train_step(model, optimizer, metrics, jnp.asarray(batch, dtype=jnp.int32))
 
         step += 1
 
